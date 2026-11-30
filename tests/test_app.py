@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 import os
+import sqlite3
+import struct
 import sys
 
 import pytest
@@ -50,6 +52,12 @@ def add_stroke(client, sx, sy, w, h, px, py, expect=201):
         "/strokes",
         json={"sample": {"x": sx, "y": sy, "w": w, "h": h}, "patch": {"x": px, "y": py}},
     )
+    assert r.status_code == expect, r.text
+    return r
+
+
+def seal(client, expect=200):
+    r = client.post("/seal")
     assert r.status_code == expect, r.text
     return r
 
@@ -331,3 +339,280 @@ def test_persistence_across_restart(tmp_path):
         body, img = state(c2)
         assert body["review"]["count"] == 0
         assert px(img, 0, 8) == base_val(0, 8)
+
+
+# ---- seal: new base for the next round -------------------------------------
+
+
+def test_seal_requires_image(client):
+    assert client.post("/seal").status_code == 404
+
+
+def test_seal_bakes_composite_and_continues_numbering(client):
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    r = seal(client)
+    body = r.json()
+    assert body["round"] == 1
+    assert body["sealed_strokes"] == 1
+    assert body["marked_pixels"] == 0
+    assert body["by_revoked_stroke"] == {}
+    # the composite became the new base: stroke 1's paste is now baked in
+    _, img = state(client)
+    assert px(img, 8, 0) == base_val(0, 0)
+    # stroke numbers keep increasing across the seal
+    r = add_stroke(client, 0, 0, 2, 2, 4, 4)
+    assert r.json()["id"] == 2
+    assert r.json()["round"] == 1
+    assert r.json()["bit"] == 0  # fresh provenance bits for the new round
+    body, _ = state(client)
+    assert body["round"] == 1
+    assert body["strokes"][0]["sealed"] is True
+    assert body["strokes"][1]["sealed"] is False
+
+
+def test_sealed_strokes_cannot_be_revoked(client):
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    seal(client)
+    r = client.delete("/strokes/1")
+    assert r.status_code == 409
+    assert "sealed" in r.json()["detail"]
+    # the sealed stroke is part of the base now, nothing was flagged
+    body, img = state(client)
+    assert body["review"]["count"] == 0
+    assert px(img, 8, 0) == base_val(0, 0)
+
+
+def test_seal_opens_fresh_quota(client):
+    upload(client)
+    for i in range(32):
+        add_stroke(client, 0, 0, 1, 1, i % 16, i // 16)
+    add_stroke(client, 0, 0, 1, 1, 0, 0, expect=409)
+    seal(client)
+    # a fresh round allows 32 more strokes; revoking still holds the slot
+    for i in range(32):
+        add_stroke(client, 0, 0, 1, 1, i % 16, i // 16)
+    add_stroke(client, 0, 0, 1, 1, 0, 0, expect=409)
+    assert client.delete("/strokes/33").status_code == 200  # first round-1 stroke
+    add_stroke(client, 0, 0, 1, 1, 0, 0, expect=409)
+
+
+# ---- seal: review marks -----------------------------------------------------
+
+
+def test_seal_keeps_visible_review_marks(client):
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    add_stroke(client, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+    client.delete("/strokes/1")
+    r = seal(client)
+    body = r.json()
+    assert body["marked_pixels"] == 16
+    assert body["by_revoked_stroke"] == {"1": 16}
+    # marks survive the seal; /state still counts them under stroke 1
+    body, _ = state(client)
+    assert body["review"]["count"] == 16
+    assert body["review"]["by_revoked_stroke"] == {"1": 16}
+    got = {(c["x"], c["y"]) for c in body["review"]["coordinates"]}
+    assert got == {(x, 8 + y) for x in range(4) for y in range(4)}
+
+
+def test_marks_transfer_with_sampling(client):
+    """标记随像素转贴: sampling marked pixels carries the marks along."""
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    add_stroke(client, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+    client.delete("/strokes/1")
+    seal(client)
+    add_stroke(client, 0, 8, 4, 4, 4, 12)  # id 3: copies the marked region
+    body, _ = state(client)
+    assert body["review"]["count"] == 32
+    assert body["review"]["by_revoked_stroke"] == {"1": 32}
+    got = {(c["x"], c["y"]) for c in body["review"]["coordinates"]}
+    assert got == (
+        {(x, 8 + y) for x in range(4) for y in range(4)}
+        | {(4 + x, 12 + y) for x in range(4) for y in range(4)}
+    )
+
+
+def test_clean_cover_hides_marks_and_revoke_reexposes(client):
+    """干净贴补盖住标记暂不计入；撤回覆盖笔后露出的标记重新计入。"""
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    add_stroke(client, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+    client.delete("/strokes/1")
+    seal(client)
+    add_stroke(client, 4, 4, 4, 4, 0, 8)   # id 3: clean stroke covers the marks
+    body, _ = state(client)
+    assert body["review"]["count"] == 0
+    client.delete("/strokes/3")
+    body, _ = state(client)
+    assert body["review"]["count"] == 16
+    assert body["review"]["by_revoked_stroke"] == {"1": 16}
+
+
+def test_marks_and_current_round_revokes_count_together(client):
+    """After sealing, new-round revokes and old marks share one review set."""
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    add_stroke(client, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+    client.delete("/strokes/1")
+    seal(client)                            # marks: 16 px under stroke 1
+    add_stroke(client, 0, 0, 2, 2, 12, 12)  # id 3 (round 1)
+    add_stroke(client, 12, 12, 2, 2, 14, 0)  # id 4: tainted by 3
+    client.delete("/strokes/3")
+    body, _ = state(client)
+    review = body["review"]
+    assert review["count"] == 16 + 4
+    assert review["by_revoked_stroke"] == {"1": 16, "3": 4}
+
+
+def test_seal_failure_keeps_base_strokes_and_review(client, monkeypatch):
+    """A failing seal must leave base, strokes and review results untouched."""
+    from app.db import Store
+
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)   # id 1
+    add_stroke(client, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+    client.delete("/strokes/1")
+    before, _ = state(client)
+
+    def boom(self, png, markers):
+        raise RuntimeError("simulated storage failure")
+
+    monkeypatch.setattr(Store, "seal", boom)
+    with TestClient(client.app, raise_server_exceptions=False) as c2:
+        assert c2.post("/seal").status_code == 500
+    monkeypatch.undo()
+
+    after, img = state(client)
+    assert after["round"] == 0
+    assert after["png_base64"] == before["png_base64"]
+    assert after["review"] == before["review"]
+    assert [s["id"] for s in after["strokes"]] == [1, 2]
+    # round 0 is still open: stroke 2 can still be revoked
+    assert client.delete("/strokes/2").status_code == 200
+
+
+def test_replace_image_clears_marks(client):
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)
+    add_stroke(client, 8, 0, 4, 4, 0, 8)
+    client.delete("/strokes/1")
+    seal(client)
+    body, _ = state(client)
+    assert body["review"]["count"] == 16
+    r = upload(client)  # plain image replacement clears marks and the round
+    assert r.json()["markers_cleared"] is True
+    body, _ = state(client)
+    assert body["round"] == 0
+    assert body["review"]["count"] == 0
+    assert body["strokes"] == []
+
+
+def test_demo_seed_clears_marks(client):
+    upload(client)
+    add_stroke(client, 0, 0, 4, 4, 8, 0)
+    add_stroke(client, 8, 0, 4, 4, 0, 8)
+    client.delete("/strokes/1")
+    seal(client)
+    r = client.post("/demo/seed")
+    assert r.status_code == 200
+    assert r.json()["markers_cleared"] is True
+    body, _ = state(client)
+    assert body["round"] == 0
+    assert body["review"]["count"] == 0
+
+
+# ---- seal: durability --------------------------------------------------------
+
+
+def test_repeat_seal_and_restart(tmp_path):
+    """Repeated sealing and restarts keep marks, rounds and undo working."""
+    db = str(tmp_path / "seal.db")
+    with TestClient(create_app(db)) as c1:
+        upload(c1)
+        add_stroke(c1, 0, 0, 4, 4, 8, 0)   # id 1
+        add_stroke(c1, 8, 0, 4, 4, 0, 8)   # id 2 (tainted by 1)
+        c1.delete("/strokes/1")
+        r = seal(c1)
+        assert r.json()["marked_pixels"] == 16
+        add_stroke(c1, 0, 8, 4, 4, 12, 12)  # id 3: carries the marks along
+        before, _ = state(c1)
+        assert before["review"]["count"] == 32
+
+    # restart: same file, brand-new app
+    with TestClient(create_app(db)) as c2:
+        after, _ = state(c2)
+        assert after["review"] == before["review"]
+        assert after["round"] == 1
+        # seal again: marks from round 0 survive a second seal
+        r = seal(c2)
+        assert r.json()["round"] == 2
+        assert r.json()["marked_pixels"] == 32
+        assert r.json()["by_revoked_stroke"] == {"1": 32}
+        # keep editing in round 2 after the restart
+        r = add_stroke(c2, 0, 8, 4, 4, 4, 12)
+        assert r.json()["id"] == 4
+        assert r.json()["round"] == 2
+        body, _ = state(c2)
+        assert body["review"]["count"] == 48
+        assert body["review"]["by_revoked_stroke"] == {"1": 48}
+
+
+OLD_SCHEMA = """
+CREATE TABLE image (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    png BLOB NOT NULL,
+    uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE strokes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER NOT NULL UNIQUE,
+    sample_x INTEGER NOT NULL, sample_y INTEGER NOT NULL,
+    patch_x INTEGER NOT NULL, patch_y INTEGER NOT NULL,
+    w INTEGER NOT NULL, h INTEGER NOT NULL,
+    sample_data BLOB NOT NULL, sample_prov BLOB NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def test_old_database_migrates(tmp_path):
+    """A database from the previous schema version keeps working (旧库也能用)."""
+    db = str(tmp_path / "old.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(OLD_SCHEMA)
+    conn.execute(
+        "INSERT INTO image (id, width, height, png) VALUES (1, 16, 16, ?)",
+        (make_png(16, 16),),
+    )
+    # one active legacy stroke: paste base(0..3,0..3) at (8,0), prov bit 0
+    sample = bytes(base_val(x, y) for y in range(4) for x in range(4))
+    conn.execute(
+        "INSERT INTO strokes (seq, sample_x, sample_y, patch_x, patch_y, w, h,"
+        " sample_data, sample_prov) VALUES (0, 0, 0, 8, 0, 4, 4, ?, ?)",
+        (sample, struct.pack("<16I", *([1] * 16))),
+    )
+    conn.commit()
+    conn.close()
+
+    with TestClient(create_app(db)) as c:
+        body, img = state(c)
+        assert body["round"] == 0
+        assert px(img, 8, 0) == base_val(0, 0)  # legacy stroke still replays
+        assert body["strokes"][0]["bit"] == 0   # backfilled from seq
+        # legacy stroke is still revocable
+        assert c.delete("/strokes/1").status_code == 200
+        body, img = state(c)
+        assert px(img, 8, 0) == base_val(8, 0)
+        # and the migrated database seals cleanly
+        r = seal(c)
+        assert r.json()["round"] == 1
+        r = add_stroke(c, 0, 0, 2, 2, 4, 4)
+        assert r.json()["id"] == 2
+        assert r.json()["round"] == 1
